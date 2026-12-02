@@ -1399,6 +1399,9 @@ private func _databaseArgument(for value: Any?) -> DatabaseValueConvertible? {
     case let url as URL: return url.absoluteString
     case let data as Data: return data
     case let pid as PersistentIdentifier: return pid.id
+    case let encodable as any Encodable:
+        guard let data = try? JSONEncoder().encode(encodable) else { return nil }
+        return String(decoding: data, as: UTF8.self)
     case nil: return nil
     default:
         return nil

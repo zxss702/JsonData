@@ -71,7 +71,7 @@ final class RelationshipPersistentIDPredicateTests: XCTestCase {
             Set(try reader.fetchPersistentIdentifiers(FetchDescriptor(predicate: notSelected))),
             Set([unrelated.persistentModelID, orphan.persistentModelID]))
 
-        let hasConversation = #Predicate<RestoreEvent> {
+        let hasConversation: JsonDataCore.Predicate<RestoreEvent> = #Predicate<RestoreEvent> {
             $0.conversation?.persistentModelID != nil
         }
         XCTAssertEqual(

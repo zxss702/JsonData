@@ -77,10 +77,15 @@ private struct ObservedSnapshot: @unchecked Sendable {
 
 @_cdecl("_JsonDataCore_PerformExitAutosave")
 func _JsonDataCore_PerformExitAutosave() {
-    globalContextsLock.withLock { contexts in
-        for ref in contexts {
-            ref.context?._performExitAutosave()
-        }
+    // Snapshot the live context references and release `globalContextsLock`
+    // before saving. `save()` itself acquires `globalContextsLock` to stamp
+    // sibling contexts dirty, and Foundation `Mutex` is non-reentrant, so saving
+    // while holding it here would self-deadlock the exit autosave path.
+    let contexts = globalContextsLock.withLock { contexts -> [ModelContext] in
+        contexts.compactMap { $0.context }
+    }
+    for context in contexts {
+        context._performExitAutosave()
     }
 }
 
@@ -118,6 +123,15 @@ public final class ModelContext: @unchecked Sendable {
     private var savingDeletions: [PersistentIdentifier: Int] = [:]
     private let observationRevision = Mutex(0)
     private var observedModelRevisions: [PersistentIdentifier: Int] = [:]
+
+    // Cross-context invalidation. When a sibling context sharing the same store
+    // commits rows, it stamps each target context's per-id `stale` map with that
+    // target's own generation (`staleGen`). A bare `model(for:)` cache hit reads
+    // its own `stale` marker and re-hydrates from the database only when the
+    // cached instance is dirty, so the live object (and identity `===`) is kept.
+    private let staleLock = Mutex(())
+    private var stale: [PersistentIdentifier: UInt64] = [:]
+    private var staleGen: UInt64 = 0
     /// `_bootstrapSchema` 注册的模型类型，供非泛型 `model(for:)` 扫描加载。
     internal var schemaTypes: [any PersistentModel.Type] = []
     
@@ -293,6 +307,9 @@ public final class ModelContext: @unchecked Sendable {
     private func _purgeStaleEntries() {
         identityMap = identityMap.filter { $0.value.value != nil }
         observedModelRevisions = observedModelRevisions.filter { identityMap[$0.key] != nil }
+        // Drop invalidation markers for ids this context no longer caches so the
+        // map cannot grow without bound (runs under `identityMapLock`: identity -> stale, allowed order).
+        staleLock.withLock { _ in stale = stale.filter { identityMap[$0.key] != nil } }
     }
 
     // @contributor
@@ -551,6 +568,33 @@ public final class ModelContext: @unchecked Sendable {
             }
             throw error
         }
+
+        // A sibling context sharing this store may still cache a live copy of the
+        // rows just committed here. Stamp each such target's per-id `stale` marker
+        // with the target's own generation so its next bare `model(for:)` hit
+        // re-hydrates. `identityMapLock` is already released and no lock is held
+        // here; lock order is global -> (other's) stale, never nested with identity.
+        //
+        // Stamp every committed id UNCONDITIONALLY (no cache filter). A "stamp only ids
+        // already cached" filter races with the sibling's miss-load-then-register window:
+        // if the sibling reads an old row and has not yet registered it when we save, the
+        // filter would skip it and the commit would be lost forever. Growth stays bounded
+        // because `_purgeStaleEntries` (on `fetch`) keeps only ids the context caches live,
+        // and a marker is cleared once consumed by a refresh.
+        let committed = (toInsert + toUpdate + toDelete).map { $0.persistentModelID }
+        let myStorePath = databaseQueue.path
+        globalContextsLock.withLock { contexts in
+            for ref in contexts {
+                guard let other = ref.context, other !== self,
+                      other.databaseQueue.path == myStorePath else { continue }
+                other.staleLock.withLock { _ in
+                    other.staleGen += 1
+                    let g = other.staleGen
+                    for id in committed { other.stale[id] = g }
+                }
+            }
+        }
+
         _postContextDidChange()
     }
 
@@ -1073,11 +1117,21 @@ public final class ModelContext: @unchecked Sendable {
 
     /// 通过持久化标识符查找并返回模型实例（对齐 SwiftData 非泛型 API，便于 `as? ConcreteType`）。
     public func model(for id: PersistentIdentifier) -> any PersistentModel {
-        if let cached = identityMapLock.withLock({ _ -> (any PersistentModel)? in
-            if let inserted = insertedModels[id] { return inserted }
-            if let ref = identityMap[id], let cached = ref.value { return cached }
-            return nil
-        }) {
+        // Reap invalidation markers for ids this context no longer caches live, so a
+        // context that only reads here (no `fetch`, hence no fetch-side purge) still
+        // bounds `stale`. Runs BEFORE the DB read of this call, so a sibling commit
+        // landing during our read->register window is stamped after this and survives
+        // to the next call (never cleared here).
+        identityMapLock.withLock { _ in _purgeStaleEntries() }
+        let hit = identityMapLock.withLock({ _ -> (model: any PersistentModel?, refreshable: Bool) in
+            if let inserted = insertedModels[id] { return (inserted, false) }
+            if let ref = identityMap[id], let cached = ref.value {
+                return (cached, !cached._isFault && !cached._isFaulting && !_isPendingLocked(id))
+            }
+            return (nil, false)
+        })
+        if let cached = hit.model {
+            if hit.refreshable { _refreshStaleModel(cached, id: id) }
             return cached
         }
 
@@ -1109,12 +1163,17 @@ public final class ModelContext: @unchecked Sendable {
 
     /// 通过持久化标识符查找并返回指定类型的模型实例。
     public func model<T: PersistentModel>(for id: PersistentIdentifier) -> T? {
-        if let cached = identityMapLock.withLock({ _ -> T? in
+        // See the non-generic `model(for:)`: reap cold markers before the DB read so a
+        // commit landing during read->register is never lost.
+        identityMapLock.withLock { _ in _purgeStaleEntries() }
+        let hit = identityMapLock.withLock({ _ -> (model: T?, refreshable: Bool) in
             if let ref = identityMap[id], let cached = ref.value as? T, !cached._isFault, !cached._isFaulting {
-                return cached
+                return (cached, !_isPendingLocked(id))
             }
-            return nil
-        }) {
+            return (nil, false)
+        })
+        if let cached = hit.model {
+            if hit.refreshable { _refreshStaleModel(cached, id: id) }
             return cached
         }
 
@@ -1127,6 +1186,77 @@ public final class ModelContext: @unchecked Sendable {
         } catch {
             return nil
         }
+    }
+
+    // Whether `id` is locally dirty: an unsaved insert/update/delete, or captured
+    // by an in-flight save. Keeps a local edit authoritative over a cross-context
+    // refresh. Must be called while `identityMapLock` is held (reads only identity
+    // -guarded maps, acquires no other lock).
+    private func _isPendingLocked(_ id: PersistentIdentifier) -> Bool {
+        insertedModels[id] != nil
+            || changedModels[id] != nil
+            || deletedModels[id] != nil
+            || savingModels[id] != nil
+            || savingDeletions[id] != nil
+    }
+
+    // Re-hydrate a cached live instance from the shared store when a sibling save
+    // marked it stale. Lock order: stale -> identity -> (release) -> stale; the DB
+    // read runs outside every lock. The live object identity is preserved and a
+    // local pending edit is never clobbered: the pre-`_copy` re-check runs inside
+    // `identityMapLock` and the copy happens only after that lock is released.
+    private func _refreshStaleModel(_ cached: any PersistentModel, id: PersistentIdentifier) {
+        let g = staleLock.withLock { _ in stale[id] }
+        guard let g else { return }
+
+        let type = type(of: cached)
+        do { try _ensureTable(for: type) } catch { return }
+        let cols = _columns(for: type)
+        let selectCols = (["_id"] + cols.map { _quote(identifier: $0.columnName) }).joined(separator: ", ")
+        let tableName = _quote(identifier: _tableName(for: type))
+
+        // Fetch the row and stamp an observation revision atomically in the same DB
+        // read, so `observedModelRevisions[id]` lands in the snapshot's ordering space
+        // and any older, not-yet-delivered @Query snapshot is dropped by the merge.
+        let read: (row: Row?, revision: Int)? = try? databaseQueue.read { db in
+            let r = observationRevision.withLock { $0 += 1; return $0 }
+            let row = try Row.fetchOne(
+                db,
+                sql: "SELECT \(selectCols) FROM \(tableName) WHERE _id = ?",
+                arguments: [id.id]
+            )
+            return (row, r)
+        }
+        guard let read, let row = read.row else { return }
+
+        let fresh = type.init()
+        fresh.persistentModelID = id
+        if let schemaModel = fresh as? any _JsonDataSchemaProviding {
+            schemaModel._populateFromColumnValues(_rowToValues(row, columns: cols), context: self)
+        }
+        fresh._modelContext = self
+        fresh._isFault = false
+
+        // Re-check pending and record the revision BEFORE mutating the live instance.
+        // If the local object turned dirty meanwhile, discard fresh and keep the marker.
+        let dirty = identityMapLock.withLock { _ -> Bool in
+            if _isPendingLocked(id) { return true }
+            observedModelRevisions[id] = max(observedModelRevisions[id] ?? 0, read.revision)
+            return false
+        }
+        if dirty { return }
+
+        // `_isFaulting` suppresses `_modelDidChange` during the copy so the refresh
+        // does not mark the object dirty (no autosave re-entry, no inverse cascade),
+        // while the Field setters still notify `@Observable` for the UI.
+        cached._isFaulting = true
+        cached._isFault = false
+        cached._copy(from: fresh)
+        cached._isFaulting = false
+
+        // Clear the marker only if a concurrent sibling save did not bump the
+        // generation; otherwise retry on the next read with the newest data.
+        staleLock.withLock { _ in if stale[id] == g { stale[id] = nil } }
     }
 
     // @contributor
